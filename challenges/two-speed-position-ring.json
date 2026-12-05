@@ -6,6 +6,13 @@
    "milestone": 0,
    "result": "survived",
    "detail": ""
+  },
+  {
+   "at": "2026-12-05T12:34:08Z",
+   "model": "hee-baseline",
+   "milestone": 1,
+   "result": "survived",
+   "detail": ""
   }
  ],
  "flags": []
