@@ -7,8 +7,8 @@ from functools import cached_property
 import random
 from typing import Any, Dict, Iterable, List, Tuple
 
-MAX_SET_CARDINALITY = 32
-MAX_ELEMENT_VALUE = 300
+MAX_SET_CARDINALITY = 34
+MAX_ELEMENT_VALUE = 320
 
 
 class IntSet:

@@ -4,7 +4,7 @@ A `programs` problem writes a small program in the problem file (an algorithm, a
 parser, ...) and claims a property of it for every input, e.g. "this greedy schedule is always optimal". A
 counterexample is an input on which the property fails, like a hack in competitive programming.
 
-The input `x` is `{"ints": [...], "text": "..."}` (either key may be omitted): up to 64 integers with absolute
+The input `x` is `{"ints": [...], "text": "..."}` (either key may be omitted): up to 80 integers with absolute
 value at most 10^6, and up to 256 printable ASCII characters (plus newlines).
 """
 
@@ -14,7 +14,7 @@ import random
 import string
 from typing import Any, Dict, List, Sequence, Tuple
 
-MAX_INTS = 64
+MAX_INTS = 80
 MAX_ABS = 10**6
 MAX_TEXT = 256
 ALPHABET = set(string.printable) - set("\t\r\x0b\x0c")
