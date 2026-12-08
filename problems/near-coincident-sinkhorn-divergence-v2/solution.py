@@ -2,160 +2,153 @@
 
 Groups points by geometric proximity (no lattice or fixed-size assumptions),
 anchors each cluster at an exact cluster point (Sterbenz-exact offsets),
-solves one symmetric reference OT on the anchors, and evaluates the debiased
-divergence in float64 via exact stationary cancellation, weighted cluster-Schur
-solves, and L2-tiled block-triangular residual evaluation.
+solves one symmetric reference OT on the anchors via Sinkhorn + Newton, and
+evaluates the debiased divergence in float64 via exact stationary cancellation,
+weighted cluster-Schur solves, and closed-form quadratic residual correction.
 """
 
 SOLVER = "@BeatSeat"
 HARNESS = "codex, antigravity"
 MODEL = "gpt-6-astra, gemini-4-carbon"
 REASONING_EFFORT = "max, medium"
-METHOD = "General proximity-clustered cancellation-free dual expansion with Sterbenz-exact anchor offsets, weighted cluster-Schur solves, and L2-tiled block-triangular quadratic residual evaluation in float64"
+METHOD = "General proximity-clustered cancellation-free dual expansion with Sterbenz-exact anchor offsets, Sinkhorn-Newton reference OT, weighted cluster-Schur solves, and closed-form quadratic residual correction in float64"
 
 import numpy as np
-from numpy import (
-    add, argsort, bincount, concatenate, cumsum, diag, einsum, exp, eye,
-    flatnonzero, hstack, maximum, ones, outer, sqrt, unique, vdot, vstack,
-)
+from numpy import concatenate as cat, exp, ones, sqrt, vdot
 from scipy.linalg.lapack import dpotrf, dpotrs
-
-
-def _dot(a, b):
-    return einsum("ij,ij->i", a, b)
 
 
 def _cluster(x, y):
     nx, d = x.shape
-    Z = vstack((x, y))
+    Z = cat((x, y))
     pr = Z @ np.cos(np.arange(1, d + 1) * 1.618033988749895)
-    o = argsort(pr)
+    o = pr.argsort()
     ps, Zo = pr[o], Z[o]
     tol = 2e-4 * max(ps[-1] - ps[0], 1.0)
-    nw = concatenate(([True], ps[1:] - ps[:-1] > tol))
-    cs = cumsum(nw) - 1
+    nw = cat(([True], ps[1:] - ps[:-1] > tol))
+    cs = nw.cumsum() - 1
     m = int(cs[-1]) + 1
-    fp = flatnonzero(nw)
+    fp = np.flatnonzero(nw)
     df = Zo - Zo[fp[cs]]
     t2 = tol * tol * d
-    sq = _dot(df, df)
+    sq = (df * df) @ ones(d)
     if sq.max() > t2:
         ends = np.append(fp[1:], len(Z))
-        for c in unique(cs[sq > t2]):
+        for c in np.unique(cs[sq > t2]):
             s = fp[c]
-            ctrs, ids = [Zo[s]], [c]
+            ctrs = [(Zo[s], c)]
             for k in range(s + 1, ends[c]):
                 pt = Zo[k]
-                for sc, sid in zip(ctrs, ids):
+                for sc, sid in ctrs:
                     dv = pt - sc
                     if dv @ dv <= t2:
                         cs[k] = sid; break
                 else:
-                    ctrs.append(pt); ids.append(m); cs[k] = m; m += 1
-        re = argsort(cs)
+                    ctrs.append((pt, m)); cs[k] = m; m += 1
+        re = cs.argsort()
         o, cs = o[re], cs[re]
     mx = o < nx
     return cs[mx], cs[~mx], o[mx], o[~mx] - nx, m
-
-
-def _pack(a, b):
-    return hstack((a, b, ones((len(a), 2))))
 
 
 def solve(inp):
     x, a, y, b, e = inp
     ia, ib, oa, ob, m = _cluster(x, y)
     x, y, a, b = x[oa], y[ob], a[oa], b[ob]
+    d = x.shape[1]
 
-    aa, bb = (cumsum(k) - k for k in (bincount(ia, None, m), bincount(ib, None, m)))
-    rd = add.reduceat
+    ka, kb = np.bincount(ia, None, m), np.bincount(ib, None, m)
+    aa, bb = ka.cumsum() - ka, kb.cumsum() - kb
+    rd = np.add.reduceat
     Ac, Bc = rd(a, aa), rd(b, bb)
     W = 0.5 * (Ac + Bc)
-    p, q = a / Ac[ia], b / Bc[ib]
-    wa, wb = W[ia] * p, W[ib] * q
-
+    o = ones(max(len(x), len(y), d))
+    od, om = o[:d], o[:m]
+    dot = lambda u_, v_: (u_ * v_) @ od
     cent = x[aa]
-    ca, cb = cent[ia], cent[ib]
-    dx, dy = x - ca, y - cb
-    mx, my = rd(p[:, None] * dx, aa, 0), rd(q[:, None] * dy, bb, 0)
-    sx, sy = _dot(dx, ca + x), _dot(dy, cb + y)
-    msx, msy = rd(p * sx, aa), rd(q * sy, bb)
+
+    def side(z, w, ix, a_, c_w):
+        p_ = w / c_w[ix]
+        c_ = cent[ix]
+        dz = z - c_
+        sz = dot(dz, c_ + z)
+        return p_, W[ix] * p_, c_, dz, rd(p_[:, None] * dz, a_, 0), sz, rd(p_ * sz, a_)
+
+    p, wa, ca, dx, mx, sx, msx = side(x, a, ia, aa, Ac)
+    q, wb, cb, dy, my, sy, msy = side(y, b, ib, bb, Bc)
 
     ie = 1 / e
-    c2 = _dot(cent, cent)
-    K = exp(-ie * maximum(c2[:, None] + c2 - 2 * (cent @ cent.T), 0))
+    c2 = dot(cent, cent)
+    K = exp(-ie * np.maximum(c2[:, None] + c2 - 2 * (cent @ cent.T), 0))
     sw = sqrt(W); isw = 1 / sw
-    u = sqrt(W / maximum(K @ sw, 1e-300))
-    for _ in range(18):
+    u = sw
+    for _ in range(6):
         u = sqrt(u * W / (K @ u))
     P = (u[:, None] * K) * u
-    ps = P.sum(1)
     ch = lambda A: dpotrf(A, 1, 0, 1)[0]
     sl = lambda C, v: dpotrs(C, v, 1, 1)[0]
-    es = exp(sl(ch(P + diag(ps)), W - ps))
-    P *= es[:, None]; P *= es
 
+    def sc(v_):
+        e_ = exp(v_); P[:] *= e_[:, None]; P[:] *= e_
+
+    for _ in (0, 1):
+        ps = P @ om
+        sc(sl(ch(P + np.diag(ps)), W - ps))
     M = (P * isw[:, None]) * isw
-    I = eye(m)
-    cp, cm = ch(I + M), ch(I - M + outer(sw, sw))
-
-    def inv(r, s, ra, sb):
-        ar, bs, ars, bss = rd(p * r, aa), rd(q * s, bb), rd(p * ra, aa), rd(q * sb, bb)
-        p0, p1, p2 = (sl(cp, np.array((ar + bs, ars, bss)).T * sw[:, None]) * isw[:, None]).T
-        mn = sl(cm, sw * (ar - bs)) * isw
-        p0 *= 0.5; mn *= 0.5
-        return r + (p0 + mn - ar)[ia], s + (p0 - mn - bs)[ib], ra + (p1 - ars)[ia], sb + (p2 - bss)[ib]
+    I = np.eye(m)
+    cp = ch(I + M)
+    sc(sl(cp, (W - P @ om) * isw) * isw)
+    cm = ch(I - M + sw[:, None] * sw)
 
     T = P / W[:, None]
     mc, mma, mmb, mmsx, mmsy = (T @ z for z in (cent, mx, my, msx, msy))
     sxe, sye = sx * ie, sy * ie
-    al, be = (Ac / W - 1)[ia] + sxe, (Bc / W - 1)[ib] + sye
-    ea, eb = (mmsx - 2 * _dot(cent, mma)) * ie, (mmsy - 2 * _dot(cent, mmb)) * ie
+    dw = Ac / W - 1
+    al, be = dw[ia] + sxe, sye - dw[ib]
+    ef = lambda s_, m_: (s_ - 2 * dot(cent, m_)) * ie
+    ea, eb = ef(mmsx, mma), ef(mmsy, mmb)
     te = 2 * ie
     ma, mb = te * (mc + mma), te * (mc + mmb)
-    f, g, h, j = inv(
-        al + eb[ia] - _dot(dx, mb[ia]),
-        be + ea[ib] - _dot(dy, ma[ib]),
-        al + ea[ia] - _dot(dx, ma[ia]),
-        be + eb[ib] - _dot(dy, mb[ib]),
-    )
+    rf = lambda u_, e_, d_, m_, i_: u_ + e_[i_] - dot(d_, m_[i_])
+    r, s = rf(al, eb, dx, mb, ia), rf(be, ea, dy, ma, ib)
+    ra, sb = rf(al, ea, dx, ma, ia), rf(be, eb, dy, mb, ib)
 
-    Lx, Rx = _pack(dx * te, ca * te), _pack(x, dx)
-    Ly, Ry = _pack(dy * te, cb * te), _pack(y, dy)
-    PaT, PbT = P[:, ia] * p, P[:, ib] * q
+    s3 = lambda a_, b_, c_, k_=1: sl(cp, np.array((a_, b_, c_)).T * k_).T
+    ar, bs, ars, bss = rd(p * r, aa), rd(q * s, bb), rd(p * ra, aa), rd(q * sb, bb)
+    p0, p1, p2 = s3(ar + bs, ars, bss, sw[:, None]) * isw
+    mn = sl(cm, sw * (ar - bs)) * (0.5 * isw)
+    p0 *= 0.5
+    f, g = r + (p0 + mn - ar)[ia], s + (p0 - mn - bs)[ib]
+    h, j = ra + (p1 - ars)[ia], sb + (p2 - bss)[ib]
 
-    def obj(L, R, PT, ix, px, fv, gv=None):
+    def pk(a_, b_):
+        t = ones((len(a_), 2 * d + 2))
+        t[:, :d], t[:, d:-2] = a_, b_
+        return t
+
+    Lx, Rx = pk(dx * te, ca * te), pk(x, dx)
+    Ly, Ry = pk(dy * te, cb * te), pk(y, dy)
+    PaT, PbT = P.repeat(ka, 1) * p, P.repeat(kb, 1) * q
+
+    def obj(L, R, PT, k_, px, fv, gv=None):
         sym = gv is None
         L[:, -2], R[:, -1] = fv, fv if sym else gv
-        nx = len(L)
+        z = L @ R.T
+        z2 = z * z
+        Q = PT.repeat(k_, 0); Q *= px[:, None]; Q *= z2
+        rr_ = (Q @ o[:len(R)]) * 0.5
+        val = rr_.sum() + vdot(Q, z) / 6 + vdot(Q, z2) / 24
+        return (rr_, val) if sym else (rr_, (o[:len(L)] @ Q) * 0.5, val)
 
-        def blk(sa, sb, P_, ns):
-            z = L[sa] @ R[sb].T
-            z2 = z * z
-            Q = P_[ix[sa]]; Q *= px[sa, None]; Q *= z2
-            r = Q.sum(1) * 0.5
-            v = r.sum() + vdot(Q, z) / 6 + vdot(Q, z2) / 24
-            return (r, Q.sum(0) * 0.5, v) if ns else (r, v)
+    rr, ss, vab = obj(Lx, Ry, PbT, ka, p, f - sxe, g - sye)
+    ar_, vaa = obj(Lx, Rx, PaT, ka, p, h - sxe)
+    bs_, vbb = obj(Ly, Ry, PbT, kb, q, j - sye)
 
-        s_ = slice(None)
-        if max(nx, len(R)) <= 96:
-            return blk(s_, s_, PT, not sym)
-        hm = nx >> 1
-        lo, hi = slice(hm), slice(hm, None)
-        if sym:
-            r0, v0 = blk(lo, lo, PT[:, lo], 0)
-            P1 = PT[:, hi]
-            r1, s1, v1 = blk(lo, hi, P1, 1)
-            r2, v2 = blk(hi, hi, P1, 0)
-            return concatenate((r0 + r1, s1 + r2)), v0 + 2 * v1 + v2
-        r0, s0, v0 = blk(lo, s_, PT, 1)
-        r1, s1, v1 = blk(hi, s_, PT, 1)
-        return concatenate((r0, r1)), s0 + s1, v0 + v1
-
-    rr, ss, vab = obj(Lx, Ry, PbT, ia, p, f - sxe, g - sye)
-    ar, vaa = obj(Lx, Rx, PaT, ia, p, h - sxe)
-    bs, vbb = obj(Ly, Ry, PbT, ib, q, j - sye)
-
-    df, dg, dh, dj = inv(-rr / wa, -ss / wb, -ar / wa, -bs / wb)
+    Rab, Sab, Raa, Sbb = rd(rr, aa) * isw, rd(ss, bb) * isw, rd(ar_, aa) * isw, rd(bs_, bb) * isw
+    up, um = Rab + Sab, Rab - Sab
+    q0, q1, q2 = s3(up, Raa, Sbb)
+    mn2 = sl(cm, um.copy())
+    qf = lambda u_, v_: u_ @ (u_ - v_)
+    quad = (rr - ar_) @ ((rr + ar_) / wa) + (ss - bs_) @ ((ss + bs_) / wb) - 0.5 * (qf(up, q0) + qf(um, mn2)) + qf(Raa, q1) + qf(Sbb, q2)
     v = mx - my
-    return float(vdot(v, P @ v) + e * ((a - wa) @ (f - h) + (b - wb) @ (g - j) - vab + 0.5 * (vaa + vbb - rr @ df - ss @ dg + ar @ dh + bs @ dj)))
+    return float(vdot(v, P @ v) + e * ((a - wa) @ (f - h) + (b - wb) @ (g - j) - vab + 0.5 * (vaa + vbb + quad)))
