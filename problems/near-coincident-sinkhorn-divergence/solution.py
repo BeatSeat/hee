@@ -1,195 +1,180 @@
+"""Shared-anchor evaluation of balanced Sinkhorn divergence."""
+
 from decimal import Context, Decimal
+from math import fsum
+from numpy import column_stack, ones, sqrt, diag, exp as exponential, add as addition
 import numpy as np
-from scipy.linalg import cho_factor, cho_solve, solve as linsolve
 from scipy.spatial.distance import cdist
+from scipy.linalg.lapack import dpotrf, dpotrs
 
-SOLVER = "@xiaoxiaoxiaotao"
-HARNESS = "antigravity, devin"
-MODEL = "gemini-4-neon, swe-2.1-max"
-METHOD = "Vectorized double-double kernel and marginal refinement with Schur-complement Newton warm start"
-
-
-def _build_pow2_table():
-    ctx = Context(prec=50)
-    two = Decimal(2)
-    d64 = Decimal(64)
-    hi = np.empty(64, dtype=np.float64)
-    lo = np.empty(64, dtype=np.float64)
-    for k in range(64):
-        val = ctx.power(two, ctx.divide(Decimal(k), d64))
-        h = float(val)
-        hi[k] = h
-        lo[k] = float(ctx.subtract(val, Decimal(h)))
-    ln2_64 = ctx.divide(ctx.ln(two), d64)
-    lsh = float(ln2_64)
-    lsl = float(ctx.subtract(ln2_64, Decimal(lsh)))
-    return hi, lo, np.float64(lsh), np.float64(lsl)
+SOLVER = "@BeatSeat"
+HARNESS = "codex"
+MODEL = "gpt-6.2-astra"
+REASONING_EFFORT = "ultra"
+METHOD = "Shared-anchor dual expansion with cluster Schur corrections, signed mass differences and adaptive-precision dense fallback."
 
 
-PH, PL, LSH, LSL = _build_pow2_table()
+def precise(x, a, y, b, e):
+    # The fallback works directly with the input geometry without anchor groups.
+    def value(x, a, y, b):
+        # Context-bound ufuncs preserve the selected precision in reductions.
+        def op(fn, n):
+            return np.frompyfunc(fn, n, 1)
 
+        dec = op(Decimal.from_float, 1)
+        add, sub, mul, div = (
+            op(fn, 2) for fn in (c.add, c.subtract, c.multiply, c.divide)
+        )
+        exp, log = op(c.exp, 1), op(c.ln, 1)
+        X, Y, A, B = map(dec, (x, y, a, b))
+        dx = sub(X[:, None], Y)
+        cost = div(add.reduce(mul(dx, dx), axis=2), Decimal(-e))
+        # Continue from a well-connected Gibbs kernel. Squaring the scaling
+        # preserves its potential in cost units when epsilon is halved.
+        levels = max(0, int(np.log2(max(1, -float(cost.min())))))
+        K = exp(div(cost, 2**levels))
+        V = dec(ones(len(b)))
+        for level in range(levels + 1):
+            if level:
+                K, V = mul(K, K), mul(V, V)
+            for _ in range(240):
+                Q = mul(K, V)
+                U = div(A, add.reduce(Q, axis=1))
+                P = mul(U[:, None], Q)
+                r = sub(B, add.reduce(P))[:-1]
+                scale = max(map(abs, r), default=0)
+                if scale < Decimal(10) ** (6 - digits):
+                    break
+                p = np.array(P, float)
+                h = (p.T / a) @ p
+                np.fill_diagonal(h, 0)
+                H = diag(h.sum(1)) - h
+                unit = np.linalg.lstsq(
+                    H[:-1, :-1], div(r, scale).astype(float), rcond=None
+                )[0]
+                step = mul(dec(unit), scale)
+                damping = max(1, max(map(abs, step)) / 4)
+                V[:-1] = mul(V[:-1], exp(div(step, damping)))
+            else:
+                raise ValueError("transport refinement failed")
+        return c.add(add.reduce(mul(A, log(U))), add.reduce(mul(B, log(V))))
 
-def ts(a, b):
-    s = a + b
-    z = s - a
-    return s, (a - (s - z)) + (b - z)
-
-
-def tp(a, b):
-    p = a * b
-    ca = 134217729.0 * a
-    ah = ca - (ca - a)
-    al = a - ah
-    cb = 134217729.0 * b
-    bh = cb - (cb - b)
-    bl = b - bh
-    return p, ((ah * bh - p) + ah * bl + al * bh) + al * bl
-
-
-def add(ah, al, bh, bl):
-    s, e = ts(ah, bh)
-    return ts(s, e + al + bl)
-
-
-def sub(ah, al, bh, bl):
-    return add(ah, al, -bh, -bl)
-
-
-def mul(ah, al, bh, bl):
-    p, e = tp(ah, bh)
-    return ts(p, e + ah * bl + al * bh)
-
-
-def div(ah, al, bh, bl):
-    q = np.asarray(ah) / np.asarray(bh)
-    ph, pl = tp(q, bh)
-    return ts(q, ((ah - ph) - pl + al - q * bl) / bh)
-
-
-def sum0(ph, pl):
-    h, l = ph, pl
-    while len(h) > 1:
-        m = len(h) // 2
-        hh, ll = add(h[:m], l[:m], h[m : 2 * m], l[m : 2 * m])
-        if len(h) % 2:
-            hh = np.r_[hh, h[-1:]]
-            ll = np.r_[ll, l[-1:]]
-        h, l = hh, ll
-    return h[0], l[0]
-
-
-def matvec(Kh, Kl, vh, vl):
-    ph, pl = mul(Kh, Kl, vh[None, :], vl[None, :])
-    return sum0(np.transpose(ph), np.transpose(pl))
-
-
-def expdd(xh, xl):
-    qf = np.rint(xh * (64.0 / np.log(2.0)))
-    ch, cl = tp(qf, LSH)
-    rh, rl = sub(xh, xl, ch, cl + qf * LSL)
-    sh, sl = add(np.ones_like(rh), np.zeros_like(rh), rh, rl)
-    r2h, r2l = mul(rh, rl, rh, rl)
-    t = ((((rh / 5040.0 + 1.0 / 720.0) * rh + 1.0 / 120.0) * rh + 1.0 / 24.0) * rh + 1.0 / 6.0)
-    th, tl = ts(0.5, t * rh)
-    th, tl = mul(r2h, r2l, th, tl)
-    sh, sl = add(sh, sl, th, tl)
-    q = qf.astype(np.int64)
-    n = np.floor_divide(q, 64)
-    j = (q - 64 * n).astype(int)
-    sh, sl = mul(sh, sl, PH[j], PL[j])
-    return np.ldexp(sh, n), np.ldexp(sl, n)
-
-
-def logdd(xh, xl):
-    yh, yl = ts(np.log(xh), xl / xh)
-    eh, el = expdd(yh, yl)
-    qh, ql = div(eh, el, xh, xl)
-    rh, rl = sub(qh, ql, np.ones_like(qh), np.zeros_like(qh))
-    return sub(yh, yl, rh, rl)
-
-
-def kernel(x, y, e):
-    K0 = -cdist(x, y, "sqeuclidean")
-    eh = np.float64(e)
-    rh, rl = div(1.0, 0.0, eh, np.zeros_like(eh))
-    Kh, Kl = mul(K0, np.zeros_like(K0), rh, rl)
-    if x is y:
-        iu = np.triu_indices(len(x))
-        eh2, el2 = expdd(Kh[iu], Kl[iu])
-        Kh = np.zeros_like(K0)
-        Kl = np.zeros_like(K0)
-        Kh[iu] = eh2
-        Kl[iu] = el2
-        Kh[(iu[1], iu[0])] = eh2
-        Kl[(iu[1], iu[0])] = el2
-        return Kh, Kl
-    return expdd(Kh, Kl)
-
-
-def crossdd(a, b, Kh, Kl):
-    a = np.asarray(a, float)
-    b = np.asarray(b, float)
-    v = np.ones_like(b)
-    for _ in range(48):
-        v = b / (Kh.T @ (a / (Kh @ v)))
-    f = np.log(v)
-    f -= f[-1]
-    for _ in range(3):
-        v = np.exp(f)
-        u = a / (Kh @ v)
-        P = (u[:, None] * Kh) * v
-        c = P.sum(0)
-        J = np.diag(c) - (P.T / a[None, :]) @ P
-        f[:-1] += cho_solve(cho_factor(J[:-1, :-1]), (b - c)[:-1])
-    fh, fl = f.copy(), np.zeros_like(f)
-    vh, vl = expdd(fh, fl)
-    kvh, kvl = matvec(Kh, Kl, vh, vl)
-    uh, ul = div(a, np.zeros_like(a), kvh, kvl)
-    P = (uh[:, None] * Kh) * vh[None, :]
-    c = P.sum(0)
-    J = np.diag(c) - (P.T / a[None, :]) @ P
-    hh = np.zeros_like(fh)
-    hh[:-1] = cho_solve(cho_factor(J[:-1, :-1]), np.asarray((b - c)[:-1], float))
-    fh, fl = add(fh, fl, hh, np.zeros_like(hh))
-    luh, lul = logdd(uh, ul)
-    corr = (P / a[:, None]) @ hh
-    luh, lul = sub(luh, lul, corr, np.zeros_like(corr))
-    return luh, lul, fh, fl
-
-
-def symdd(a, Kh, Kl):
-    a = np.asarray(a, float)
-    u = np.sqrt(a)
-    for _ in range(24):
-        u = np.sqrt(u * a / (Kh @ u))
-    fh = np.log(u)
-    fl = np.zeros_like(fh)
-    uh, ul = expdd(fh, fl)
-    kuh, kul = matvec(Kh, Kl, uh, ul)
-    qh, ql = mul(uh, ul, kuh, kul)
-    rh, rl = sub(a, np.zeros_like(a), qh, ql)
-    P = (uh[:, None] * Kh) * uh[None, :]
-    J = np.eye(len(a)) + P / a[:, None]
-    return add(fh, fl, linsolve(J, np.asarray(rh / a, float)), np.zeros_like(rh))
-
-
-def valsum(w, lh, ll):
-    wf = np.asarray(w, float)
-    zh, zl = mul(wf, np.zeros_like(wf), lh, ll)
-    return sum0(zh[:, None], zl[:, None])
+    for digits in (54, 108, 216, 432):
+        c = Context(prec=digits)
+        ab, aa, bb = value(x, a, y, b), value(x, a, x, a), value(y, b, y, b)
+        v = c.subtract(ab, c.divide(c.add(aa, bb), Decimal(2)))
+        if abs(v) > max(abs(aa), abs(bb), 1) * Decimal(10) ** (20 - digits):
+            return float(c.multiply(v, Decimal(e)))
+    return 0.0
 
 
 def solve(inp):
     x, a, y, b, e = inp
-    Kabh, Kabl = kernel(x, y, e)
-    Kaah, Kaal = kernel(x, x, e)
-    Kbbh, Kbbl = kernel(y, y, e)
-    uah, ual, vah, val = crossdd(a, b, Kabh, Kabl)
-    xaah, xaal = symdd(a, Kaah, Kaal)
-    xbbh, xbbl = symdd(b, Kbbh, Kbbl)
-    lah, lal = sub(uah, ual, xaah, xaal)
-    lbh, lbl = sub(vah, val, xbbh, xbbl)
-    sah, sal = valsum(a, lah, lal)
-    sbh, sbl = valsum(b, lbh, lbl)
-    sh, sl = add(sah, sal, sbh, sbl)
-    return float(np.sum(mul(sh, sl, np.full_like(sh, float(e)), np.zeros_like(sh))))
+    if min(min(a), min(b)) == 0:
+        return solve((x[a > 0], a[a > 0], y[b > 0], b[b > 0], e))
+    pts = np.concatenate((x, y))
+    # Assign each atom to its first neighbor inside a ball scaled by epsilon.
+    # Only the offsets from that common anchor enter the expansion.
+    ids = (cdist(pts, pts, "sqeuclidean") < 2e-6 * e).argmax(axis=1)
+    centers, groups = np.unique(ids, return_inverse=True)
+    centers = pts[centers]
+    order = groups.argsort()
+    labels = groups[order]
+    m = len(centers)
+    mask = order < len(a)
+    i, j = labels[mask], labels[~mask]
+    ox, oy = order[mask], order[~mask] - len(a)
+    signed = np.r_[a, -b][order]
+    x, a, y, b = x[ox], a[ox], y[oy], b[oy]
+    first = lambda k: np.r_[0, np.flatnonzero(np.diff(k)) + 1]
+    A, B = (np.bincount(k, w, m) for k, w in ((i, a), (j, b)))
+    if min(A.min(), B.min()) == 0:
+        return precise(*inp)
+    W = (A + B) * 0.5
+    anchor = centers - centers[0]
+    K = exponential(-cdist(centers, centers, "sqeuclidean") / e)
+    u = sqrt(W)
+    for _ in range(5):
+        u = sqrt(u * W / (K @ u))
+    factor = lambda H: dpotrf(H, clean=0)[0]
+    apply = lambda C, r: dpotrs(C, r)[0]
+    for _ in range(6):
+        P = u[:, None] * K * u
+        row = P.sum(1)
+        if (abs(W - row) / W).max() < 1e-15:
+            break
+        u *= exponential(apply(factor(P + diag(row)), W - row))
+    sw = sqrt(W)
+    M = P / sw[:, None] / sw
+    eye = np.eye(m)
+    plus = factor(eye + M)
+    minus, info = dpotrf(eye - M + np.outer(sw, sw) / W.sum())
+    if info or minus.diagonal().min() < 1e-4:
+        return precise(*inp)
+    # Exact signed summation preserves small differences in cluster totals.
+    dw = np.array([fsum(v) for v in np.split(signed, first(labels)[1:])]) / (2 * W)
+    T = P / W[:, None]
+
+    def side(z, k, w, C, delta):
+        p = w / C[k]
+        d = z - centers[k]
+        begin = first(k)
+        mean = addition.reduceat(p[:, None] * d, begin)
+        L = column_stack((d, anchor[k])) * (2 / e)
+        R = column_stack((anchor[k] + d, d))
+        field = T @ column_stack((anchor + mean, mean))
+        return k, p, mean, L, R, begin, delta[k], W[k] * p, field, P[:, k] * p
+
+    sa, sb = side(x, i, a, A, dw), side(y, j, b, B, -dw)
+
+    def objective(left, right, sym):
+        k, p, _, L, _, begin, da, lm, field, _ = left
+        l, q, _, _, R, end, db, rm, other, matrix = right
+
+        def invert(r, s):
+            ar = addition.reduceat(r * p, begin)
+            bs = ar if sym else addition.reduceat(s * q, end)
+            pos = apply(plus, sw * ((ar + bs) * 0.5)) / sw
+            neg = 0 if sym else apply(minus, sw * ((ar - bs) * 0.5)) / sw
+            f = r + (pos + neg - ar)[k]
+            return f, f if sym else s + (pos - neg - bs)[l]
+
+        dot = lambda a, b: np.einsum("ij,ij->i", a, b)
+        r = da - dot(L, other[k])
+        s = r if sym else db - dot(right[3], field[l])
+        f, g = invert(r, s)
+        base = matrix[k] * p[:, None]
+        t = L @ R.T
+        t += f[:, None]
+        t += g
+        # For the linearized optimum, the remaining marginal defect is
+        # exactly the row/column sum of the nonlinear exponential remainder.
+        rem = t * t * (0.5 + t * (1 / 6 + t * (1 / 24 + t * (1 / 120 + t / 720))))
+        weighted = base * rem
+        rr = np.einsum("ij->i", weighted)
+        ss = rr if sym else np.einsum("ij->j", weighted)
+        correction, dual = invert(-rr / lm, -ss / rm)
+        step = correction[:, None] + dual
+        # Evaluate the gain from this Newton correction using stationarity of
+        # the linear system. Keep the change in curvature along the step.
+        quadratic = -0.5 * (rr @ correction + ss @ dual)
+        gain = quadratic - 0.5 * np.vdot(base, step * step * (t + rem + step / 3))
+        energy = rr.sum()
+        val = (lm * da) @ f + (rm * db) @ g - energy + gain
+        # The defect left by a frozen-Hessian step is first order in the
+        # change of curvature. Its remaining objective error is quadratic.
+        radius = abs(t).max() + abs(step).max()
+        uncertainty = abs(quadratic) * radius**2 + energy * radius**5 / 1000
+        return val, uncertainty, energy
+
+    cross, cross_error, ec = objective(sa, sb, False)
+    aa, a_error, ea = objective(sa, sa, True)
+    bb, b_error, eb = objective(sb, sb, True)
+    diff = sa[2] - sb[2]
+    spatial = np.vdot(diff, P @ diff)
+    v = spatial + e * (cross - (aa + bb) * 0.5)
+    if e * (cross_error + a_error + b_error) > 6e-13 * v or v <= 0.005 * (
+        abs(spatial) + e * (ec + ea + eb + abs(cross))
+    ):
+        return precise(*inp)
+    return float(v)
