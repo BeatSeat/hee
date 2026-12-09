@@ -1,210 +1,234 @@
 import numpy as np
-from scipy.linalg.blas import dsyrk
-from scipy.linalg.lapack import dpotrf, dpotrs
+from scipy.linalg.blas import ssyrk, strsv
+from scipy.linalg.lapack import spotrf
+from scipy.special import logsumexp
 
-SOLVER = "@xiaoxiaoxiaotao"
-HARNESS = "devin"
-MODEL = "swe-2.1-max"
-METHOD = "In-place SOR warm start with reduced log-domain Schur-complement chord Newton"
+SOLVER = "@BeatSeat"
+HARNESS = "codex"
+MODEL = "gpt-6.2-astra"
+REASONING_EFFORT = "ultra"
+METHOD = "Two-temperature single-precision relaxation followed by safeguarded reduced Schur Newton with float64 residuals."
+
+
+def log_solve(cost, a, b, ta, tb, gap_budget):
+    """Log-domain continuation for inputs outside the scaling kernel's range."""
+    log_a, log_b = np.log(a), np.log(b)
+    temperature = max(1.0, np.ptp(cost) / 24)
+    y = np.zeros_like(b)
+    while True:
+        p = 1 / (1 + temperature * ta)
+        beta = 1 + temperature * tb
+        kernel = -cost / temperature
+
+        def evaluate(y):
+            row = logsumexp(kernel + y, axis=1)
+            x = p * (log_a - row)
+            col = logsumexp(kernel + x[:, None], axis=0)
+            return beta * y + col - log_b, x, row, col
+
+        residual, x, row, col = evaluate(y)
+        tolerance = 1e-8 if temperature == 1 else 0.015
+        for iteration in range(2000):
+            error = abs(residual).max()
+            if error < tolerance:
+                if (
+                    temperature != 1
+                    or 0.51 * (np.exp(log_b - tb * y) @ (residual * residual))
+                    <= gap_budget
+                ):
+                    break
+            row_cond = np.exp(kernel + y - row[:, None])
+            col_cond = np.exp(kernel + x[:, None] - col)
+            jacobian = -p * (col_cond.T @ row_cond)
+            jacobian.flat[:: b.size + 1] += beta
+            try:
+                delta = np.linalg.solve(jacobian, residual)
+            except np.linalg.LinAlgError:
+                delta = np.linalg.lstsq(jacobian, residual, rcond=None)[0]
+            factor = 1.0
+            for trial in range(32):
+                candidate = y - factor * delta
+                state = evaluate(candidate)
+                if abs(state[0]).max() < error:
+                    break
+                factor *= 0.5
+            else:
+                candidate = y - residual / beta
+                state = evaluate(candidate)
+            y = candidate
+            residual, x, row, col = state
+        if temperature == 1:
+            return x, y
+        finer = max(1.0, temperature * 0.25)
+        y *= temperature / finer
+        temperature = finer
+
+
+def log_product(kernel, y, limit):
+    shift = y.max()
+    if -26 < shift < limit:
+        return np.log2(kernel @ np.exp2(y))
+    return np.log2(kernel @ np.exp2(y - shift)) + shift
+
+
+def relax(kernel, log_a, log_b, p, q, omega, sweeps, limit):
+    """Single-precision SOR in base-two log scaling coordinates."""
+    p, q, omega = map(np.float32, (p, q, omega))
+    la, lb = log_a.astype(np.float32), log_b.astype(np.float32)
+    x = p * (la - np.log2(kernel @ np.ones_like(lb)))
+    y = q * (lb - log_product(kernel.T, x, limit))
+    wx, wy = omega * p, omega * q
+    row, col = wx * la, wy * lb
+    keep = 1 - omega
+    kt = kernel.T
+    for _ in range(sweeps):
+        update = log_product(kernel, y, limit)
+        update *= wx
+        x *= keep
+        x += row
+        x -= update
+        update = log_product(kt, x, limit)
+        update *= wy
+        y *= keep
+        y += col
+        y -= update
+    return x, y
+
+
+def fast(cost, a, b, eps, ra, rb):
+    ta, tb = eps / ra, eps / rb
+    la, lb = np.log2(a), np.log2(b)
+    # Select the log-domain solver before creating out-of-range float32 weights.
+    if cost.min() < -40 * eps or max(abs(la).max(), abs(lb).max()) > 80:
+        return None
+
+    temperature = 10.0
+    inv_unit = -1.4426950408889634 / eps
+    hot = np.multiply(cost, inv_unit / temperature, dtype=np.float32, order="C")
+    np.maximum(hot, -90, out=hot)
+    np.exp2(hot, out=hot)
+    headroom = 125 - np.log2(max(hot.shape))
+    x, y = relax(
+        hot,
+        la,
+        lb,
+        1 / (1 + temperature * ta),
+        1 / (1 + temperature * tb),
+        1.65,
+        10,
+        min(120, headroom - 6),
+    )
+    # Split the entropy correction in proportion to the marginal penalties.
+    x0 = temperature * x.astype(np.float64) - (temperature - 1) * (ra / (ra + rb)) * la
+    y0 = temperature * y.astype(np.float64) - (temperature - 1) * (rb / (ra + rb)) * lb
+    kernel = np.multiply(cost, inv_unit, order="C")
+    kernel += x0[:, None]
+    kernel += y0
+    peak = kernel.max()
+    if not peak < 95:
+        return None
+    np.maximum(kernel, -700, out=kernel)
+    np.exp2(kernel, out=kernel)
+    row_target, col_target = la - ta * x0, lb - tb * y0
+    p, q = 1 / (1 + ta), 1 / (1 + tb)
+    warm = np.maximum(kernel, 1e-28).astype(np.float32)
+    _, y = relax(
+        warm,
+        row_target,
+        col_target,
+        p,
+        q,
+        1.82,
+        14,
+        min(120, headroom - max(peak, -92)),
+    )
+    y = y.astype(np.float64) if abs(y).max() < 300 else np.zeros_like(b)
+
+    target = 1e-12 + 1e-11 * (ra + rb) * a.sum()
+    trials = 0
+    previous_y, previous_error = y, np.inf
+    displacement = 0.0
+    for iteration in range(85):
+        if iteration % 6 == 0 and abs(y).max() > 460:
+            return None
+        v = np.exp2(y)
+        kv = kernel @ v
+        x = p * (row_target - np.log2(kv))
+        if iteration >= 4 and not abs(x).max() < 800:
+            return None
+        u = np.exp2(x)
+        ku = kernel.T @ u
+        log_ku = np.log2(np.maximum(ku, 1e-300))
+        residual = (1 + tb) * y + log_ku - col_target
+        error = abs(residual).max()
+        if iteration and error > max(1.3 * previous_error, 1e-3) and trials < 6:
+            displacement *= 0.5
+            y = previous_y - displacement
+            trials += 1
+            continue
+        if error < 0.01:
+            # For |z| < .01, KL(q*2**z || q) <= .25*q*z**2.
+            # The row KL vanishes because x was obtained by exact elimination.
+            mass = b * np.exp2(-tb * (y0 + y))
+            if 0.25 * rb * (mass @ (residual * residual)) < 0.85 * target:
+                # Bound any marginal contribution introduced by the kernel floor.
+                min_mass_log = min(
+                    (la - ta * (x0 + x)).min(), (lb - tb * (y0 + y)).min()
+                )
+                if log_ku.min() < -995:
+                    return None
+                if x.max() + y.max() - 700 > min_mass_log - 60 - np.log2(cost.size):
+                    return None
+                unit = eps * 0.6931471805599453
+                return unit * (x0 + x), unit * (y0 + y)
+        if not error < 32:
+            return None
+        if iteration == 0 or trials or error > 0.55 * previous_error:
+            # Column-mass similarity transforms the reduced Jacobian to
+            # (1+tb)I - p*B.T@B, with B the normalized coupling.
+            log_mass = y + log_ku
+            if not abs(log_mass).max() < 180:
+                return None
+            left = 0.5 * ((1 + 1 / p) * x - row_target)
+            right = 0.5 * (y - log_ku)
+            normalized = kernel * np.exp2(left)[:, None]
+            normalized *= np.exp2(right)
+            normalized = np.maximum(normalized, 1e-16).astype(np.float32)
+            schur = ssyrk(-p, normalized.T, lower=1)
+            schur.flat[:: b.size + 1] += 1 + tb
+            chol, info = spotrf(schur, lower=1, clean=0, overwrite_a=True)
+            if info:
+                return None
+            diagonal = np.exp2(0.5 * log_mass)
+        rhs = (diagonal * residual).astype(np.float32)
+        step = strsv(chol, rhs, lower=1, overwrite_x=True)
+        step = strsv(chol, step, lower=1, trans=1, overwrite_x=True) / diagonal
+        previous_y, previous_error = y, error
+        trials = 0
+        displacement = step * min(1, 65 / max(1, abs(step).max()))
+        y = previous_y - displacement
+    return None
+
 
 def solve(inp):
-    c, a, b = inp["C"], inp["a"], inp["b"]
-    ra, rb, eps = inp["rho_a"], inp["rho_b"], inp["eps"]
-    n, m = c.shape
-    la, lb = np.log(a), np.log(b)
-    inv_ra, inv_rb, inv_eps = 1.0 / ra, 1.0 / rb, 1.0 / eps
-    kernel = np.empty_like(c)
-    np.multiply(c, -inv_eps * 1.4426950408889634, out=kernel)
-    kernel += 384.0
-    np.exp2(kernel, out=kernel)
-    alpha_a, alpha_b = 1.0 + eps * inv_ra, 1.0 + eps * inv_rb
-    inv_alpha_a, inv_sum = 1.0 / alpha_a, 1.0 / (inv_ra + inv_rb)
-    log2e = 1.4426950408889634
-    inv_ln2 = 0.6931471805599453
-    la2 = la * log2e
-    lb2 = lb * log2e
-    om = 1.76
-    pow_a = ra / (ra + eps)
-    pow_b = rb / (rb + eps)
-    u = np.ones(n, dtype=np.float64)
-    v = np.ones(m, dtype=np.float64)
-    kv = np.empty(n, dtype=np.float64)
-    ktu = np.empty(m, dtype=np.float64)
-    rat = np.empty(n, dtype=np.float64)
-    ratg = np.empty(m, dtype=np.float64)
-    eF2 = np.empty(m, dtype=np.float64)
-    D = np.empty(m, dtype=np.float64)
-    rhs = np.empty(m, dtype=np.float64)
-    om_pow_a = om * pow_a
-    om_pow_b = om * pow_b
-    one_minus_om = 1.0 - om
-    ka = kernel / a[:, None]
-    kbt = kernel.T.copy()
-    kbt /= b[:, None]
-    lx = np.empty(n, dtype=np.float64)
-    ly = np.empty(m, dtype=np.float64)
-    np.matmul(ka, v, out=kv)
-    np.log2(kv, out=lx)
-    lx -= 384.0
-    lx *= -pow_a
-    np.exp2(lx, out=u)
-    np.matmul(kbt, u, out=ktu)
-    np.log2(ktu, out=ly)
-    ly -= 384.0
-    ly *= -pow_b
-    lxp = np.empty(n, dtype=np.float64)
-    lyp = np.empty(m, dtype=np.float64)
-    first_err = np.inf
-    stab = eps < 0.0125
-    mxv = float(np.max(ly))
-    mxu = float(np.max(lx))
-    for k in range(1, 250):
-        checkpoint = (k % 10 == 9)
-        if checkpoint:
-            mxv = float(np.max(ly))
-            mxu = float(np.max(lx))
-            lxp[:] = lx
-        if stab:
-            np.subtract(ly, mxv, out=v)
-            np.exp2(v, out=v)
-        else:
-            np.exp2(ly, out=v)
-        np.matmul(ka, v, out=kv)
-        np.log2(kv, out=kv)
-        kv += mxv - 384.0 if stab else -384.0
-        kv *= -om_pow_a
-        lx *= one_minus_om
-        lx += kv
-        if checkpoint:
-            lyp[:] = ly
-        if stab:
-            np.subtract(lx, mxu, out=u)
-            np.exp2(u, out=u)
-        else:
-            np.exp2(lx, out=u)
-        np.matmul(kbt, u, out=ktu)
-        np.log2(ktu, out=ktu)
-        ktu += mxu - 384.0 if stab else -384.0
-        ktu *= -om_pow_b
-        ly *= one_minus_om
-        ly += ktu
-        if checkpoint:
-            np.subtract(lx, lxp, out=rat)
-            np.abs(rat, out=rat)
-            np.subtract(ly, lyp, out=ratg)
-            np.abs(ratg, out=ratg)
-            er_chk = max(float(np.max(rat)), float(np.max(ratg))) * eps * inv_ln2 / om
-            np.multiply(lx, -eps * inv_ra, out=rat)
-            rat += la2
-            np.exp2(rat, out=rat)
-            np.multiply(ly, -eps * inv_rb, out=ratg)
-            ratg += lb2
-            np.exp2(ratg, out=ratg)
-            h = (np.log2(rat.sum()) - np.log2(ratg.sum())) * inv_sum
-            lx += h * inv_eps
-            ly -= h * inv_eps
-            if k == 9:
-                first_err = er_chk
-            elif k >= 19:
-                if er_chk > first_err * 1.05:
-                    om = max(1.68, om - 0.03)
-                else:
-                    om = min(1.92, om + 0.05)
-                om_pow_a = om * pow_a
-                om_pow_b = om * pow_b
-                one_minus_om = 1.0 - om
-            first_err = er_chk
-            if er_chk < 4.0e-3:
-                break
-    lx *= inv_ln2
-    ly *= inv_ln2
-    lym = float(np.max(ly))
-    np.exp(ly - lym, out=v)
-    np.matmul(kernel, v, out=kv)
-    np.log(kv, out=kv)
-    kv += lym - 266.168517335019
-    logkv = kv
-    np.subtract(la, logkv, out=lx)
-    lx *= pow_a
-    lxm = float(np.max(lx))
-    np.exp(lx - lxm, out=u)
-    np.matmul(kernel.T, u, out=ktu)
-    np.log(ktu, out=ktu)
-    ktu += lxm - 266.168517335019
-    logktu = ktu
-    np.multiply(ly, eps * inv_rb, out=eF2)
-    eF2 += ly
-    eF2 += logktu
-    eF2 -= lb
-    eF2 *= eps
-    np.subtract(ly, logktu, out=ratg)
-    ratg *= 0.5
-    np.subtract(lx, logkv, out=rat)
-    rat *= 0.5
-    np.exp(rat, out=rat)
-    np.exp(ratg, out=ratg)
-    B = ka
-    np.multiply(kernel, rat[:, None], out=B)
-    B *= ratg[None, :]
-    B[B < 1e-100] = 0.0
-    S = dsyrk(-inv_alpha_a * 6.44114876959713331e-232, B, trans=1, lower=1)
-    S.flat[::m + 1] += alpha_b
-    np.add(ly, logktu, out=D)
-    D *= 0.5
-    D -= np.mean(D)
-    np.exp(D, out=D)
-    lu_piv, lapack_info = dpotrf(S, lower=1, overwrite_a=True)
-    err0 = -1.0
-    for sub in range(9):
-        err = float(np.max(np.abs(eF2)))
-        if sub == 0:
-            err0 = err
-        if err < 5.0e-7:
-            break
-        if sub in (1, 2) and err > max(1e-6, 0.1 * err0):
-            np.subtract(ly, logktu, out=ratg)
-            ratg *= 0.5
-            np.subtract(lx, logkv, out=rat)
-            rat *= 0.5
-            np.exp(rat, out=rat)
-            np.exp(ratg, out=ratg)
-            np.multiply(kernel, rat[:, None], out=B)
-            B *= ratg[None, :]
-            B[B < 1e-100] = 0.0
-            S = dsyrk(-inv_alpha_a * 6.44114876959713331e-232, B, trans=1, lower=1)
-            S.flat[::m + 1] += alpha_b
-            np.add(ly, logktu, out=D)
-            D *= 0.5
-            D -= np.mean(D)
-            np.exp(D, out=D)
-            lu_piv, lapack_info = dpotrf(S, lower=1, overwrite_a=True)
-        np.multiply(D, eF2, out=rhs)
-        rhs *= -1.0
-        step = dpotrs(lu_piv, rhs, lower=1, overwrite_b=True)[0]
-        step /= D
-        step *= inv_eps
-        if sub == 0:
-            step *= 0.7
-        ly += step
-        lym = float(np.max(ly))
-        np.exp(ly - lym, out=v)
-        np.matmul(kernel, v, out=kv)
-        np.log(kv, out=kv)
-        kv += lym - 266.168517335019
-        logkv = kv
-        np.subtract(la, logkv, out=lx)
-        lx *= pow_a
-        lxm = float(np.max(lx))
-        np.exp(lx - lxm, out=u)
-        np.matmul(kernel.T, u, out=ktu)
-        np.log(ktu, out=ktu)
-        ktu += lxm - 266.168517335019
-        logktu = ktu
-        np.multiply(ly, eps * inv_rb, out=eF2)
-        eF2 += ly
-        eF2 += logktu
-        eF2 -= lb
-        eF2 *= eps
-    f = eps * lx
-    g = eps * ly
+    cost = np.asarray(inp["C"], dtype=float)
+    a = np.asarray(inp["a"], dtype=float)
+    b = np.asarray(inp["b"], dtype=float)
+    eps, ra, rb = inp["eps"], inp["rho_a"], inp["rho_b"]
+    transpose = a.size < b.size
+    if transpose:
+        cost, a, b, ra, rb = cost.T, b, a, rb, ra
+    # An exact translation of the dual makes both reference totals equal.
+    log_ratio = np.log(a.sum()) - np.log(b.sum())
+    shift = (ra / (ra + rb)) * rb * log_ratio
+    a = a * np.exp(-shift / ra)
+    b = b * np.exp(shift / rb)
+    result = fast(cost, a, b, eps, ra, rb)
+    if result is None:
+        gap_budget = (1e-12 + 1e-11 * (ra * a.sum() + rb * b.sum())) / rb
+        x, y = log_solve(cost / eps, a, b, eps / ra, eps / rb, gap_budget)
+        result = eps * x, eps * y
+    f, g = result[0] + shift, result[1] - shift
+    if transpose:
+        f, g = g, f
     return {"f": f, "g": g}
